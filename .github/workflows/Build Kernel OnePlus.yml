@@ -66,6 +66,8 @@ on:
           - oneplus_pad_3_pro
           - oneplus_pad_4
           - oneplus_ace6_ultra
+          - oneplus_16
+          - oneplus_16_aosp
       SUSFS_CI:
         type: choice
         description: "SUSFS模块下载调用方向//SUSFS module branch"
@@ -533,9 +535,10 @@ jobs:
         run: |
           cd kernel_workspace/kernel_platform
           # 获取内核 Android 版本号(KANDROID_VERSION)以及内核版本号(KERNEL_VERSION 2位)
+          KMI=""
           for f in ./common/build.config.constants ./common/build.config.common; do
             if [ -f "$f" ]; then
-              KMI=$(grep -m1 '^BRANCH=' "$f" | cut -d= -f2)
+              KMI=$(grep -m1 '^BRANCH=' "$f" | cut -d= -f2- | sed -E "s/^['\"]//; s/['\"]$//")
               [ -n "$KMI" ] && break
             fi
           done
@@ -584,29 +587,6 @@ jobs:
 
           # 内核版本的数字转换，仅前两位不包含 SUBLEVEL
           echo "KERNEL_SHORT_PATCH_VERSION=$(echo $NEW_VERSION | cut -d. -f1,2 | tr '.' '_')" >> $GITHUB_ENV
-
-      - name: Rust Version Handling
-        run: |
-          cd kernel_workspace/kernel_platform
-          # 从 build.config.constants 读取 RUSTC_VERSION
-          RUSTC_VERSION=""
-          if [[ -f ./common/build.config.constants ]]; then
-            RUSTC_VERSION=$(grep '^RUSTC_VERSION=' ./common/build.config.constants | cut -d'=' -f2 || true)
-          fi
-          if [[ -n "$RUSTC_VERSION" ]]; then
-            echo "✅ RUSTC_VERSION(原始)=$RUSTC_VERSION"
-            RUSTC_DIR_VERSION=$(echo "$RUSTC_VERSION" | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+')
-            if [[ -z "$RUSTC_DIR_VERSION" ]]; then
-              RUSTC_DIR_VERSION="$RUSTC_VERSION"
-            fi
-            echo "✅ RUSTC_DIR_VERSION(用于目录匹配)=$RUSTC_DIR_VERSION"
-            echo "RUSTC_VERSION=$RUSTC_VERSION" >> $GITHUB_ENV
-            echo "RUSTC_DIR_VERSION=$RUSTC_DIR_VERSION" >> $GITHUB_ENV
-            echo "ENABLE_RUST=true" >> $GITHUB_ENV
-          else
-            echo "✅ RUSTC_VERSION 未找到，Rust 编译已禁用"
-            echo "ENABLE_RUST=false" >> $GITHUB_ENV
-          fi
 
       # 自定义内核后缀
       - name: Custom Kernel Suffix if set
@@ -779,7 +759,7 @@ jobs:
           cd ./common
 
           if [ "${{ github.event.inputs.SUSFS_META }}" != "-1" ]; then
-            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" apply "$PWD" || echo "::warning::SusfsCompat apply 失败"
+            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" apply "$PWD"
           fi
 
           if [ "$KMI" == "android13-5.15" ] && [ "$SUBLEVEL" -lt 123 ]; then
@@ -791,10 +771,38 @@ jobs:
 
           if [ "${{ github.event.inputs.SUSFS_META }}" != "-1" ]; then
             echo "正在打susfs补丁"
-            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsContext.kts" "$PWD" "$PWD/50_add_susfs_in_gki-${{ env.KANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch"
-            patch -p1 < 50_add_susfs_in_gki-${{ env.KANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch || true
-            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" postfix "$PWD" || echo "::warning::SusfsCompat postfix 失败"
-            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" revert "$PWD" || echo "::warning::SusfsCompat revert 失败"
+            SUSFS_PATCH="50_add_susfs_in_gki-${{ env.KANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch"
+
+            if [ "$KMI" = "android16-6.12" ]; then
+              kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" prepare-patch "$PWD" "$PWD/$SUSFS_PATCH"
+            fi
+
+            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsContext.kts" "$PWD" "$PWD/$SUSFS_PATCH"
+
+            if ! patch -p1 < "$SUSFS_PATCH"; then
+              echo "::warning::SUSFS patch encountered conflicts; attempting compatibility fixes"
+
+              # 修复较旧的 5.10/5.15 LTS 内核树在 vfs_statx() 中多了一个 vfs_getattr() ,导致 SUS_KSTAT 补丁块发生偏移
+              if [ -f fs/stat.c.rej ] &&
+                 grep -q '^+orig_flow:' fs/stat.c.rej &&
+                 grep -qF 'error = user_path_at(dfd, filename, lookup_flags, &path);' fs/stat.c &&
+                 patch -p1 < "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/patches/susfs/stat_vfs_statx_lts.patch"; then
+                rm -f fs/stat.c.rej
+                echo "fs/stat.c: vfs_statx() adapted for the LTS error branch"
+              fi
+
+              # 修复 6.1.25 之前的 scripts/kallsyms.c 不包含 --lto-clang 对应的处理逻辑
+              if [ -f scripts/kallsyms.c.rej ] &&
+                 grep -q 'ksu-susfs-symbol-hide' scripts/kallsyms.c.rej &&
+                 ! grep -q 'lto-clang' scripts/kallsyms.c &&
+                 patch -p1 < "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/patches/susfs/scripts_kallsyms_no_lto_clang.patch"; then
+                rm -f scripts/kallsyms.c.rej
+                echo "scripts/kallsyms.c: adapted for pre-lto-clang source"
+              fi
+            fi
+
+            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" postfix "$PWD"
+            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" revert "$PWD"
             echo "susfs_patch完成"
           fi
           source $REJ_CHECKER
@@ -1009,7 +1017,6 @@ jobs:
           # BakaSU配置
           kcfg_set "CONFIG_KSU=y"
           kcfg_set "CONFIG_KSU_MULTI_MANAGER_SUPPORT=y"
-          kcfg_set "CONFIG_KSU_TOOLKIT_SUPPORT=y"
           if [[ -n "$KSU_CUSTOM_TAG" ]]; then
             kcfg_set "CONFIG_KSU_FULL_NAME_FORMAT=\"%TAG_NAME%-${KSU_CUSTOM_TAG}@${KSU_BUILTIN_BRANCH}[%COMMIT_SHA%]\""
           fi
@@ -1146,10 +1153,6 @@ jobs:
             kcfg_set "CONFIG_OPLUS_FEATURE_BUILDVARIANT=m"
             kcfg_set "CONFIG_OPLUS_FEATURE_OPROJECT=m"
           fi
-          if [[ "$ENABLE_RUST" == "true" ]]; then
-            kcfg_set "CONFIG_RUST=y"
-            kcfg_set "CONFIG_ANDROID_BINDER_IPC_RUST=m"
-          fi
 
       # Custom kernel build time, without adding #1 SMP PREEMPT 自定义内核构建时间，不要加入#1 SMP PREEMPT
       - name: Custom BUILD_TIME
@@ -1212,20 +1215,10 @@ jobs:
           CLANG_PREBUILT_NAME=$(basename "${CLANG_PREBUILT_NAME:-}")
           echo "✅ CLANG_PREBUILT_NAME=$CLANG_PREBUILT_NAME"
 
-          KERNEL_BUILD_TOOLS_PREBUILT_NAME=$(find "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform" -maxdepth 1 -type d -name 'prebuilts*' -exec test -d '{}/kernel-build-tools' \; -print | head -1)
-          KERNEL_BUILD_TOOLS_PREBUILT_NAME=$(basename "${KERNEL_BUILD_TOOLS_PREBUILT_NAME:-}")
-          echo "✅ KERNEL_BUILD_TOOLS_PREBUILT_NAME=$KERNEL_BUILD_TOOLS_PREBUILT_NAME"
-
-          if [[ "$ENABLE_RUST" == "true" ]]; then
-            RUST_TOOLS_PREBUILT_NAME=$(find "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform" -maxdepth 1 -type d -name 'prebuilts*' -exec test -d '{}/rust' \; -print | head -1)
-            RUST_TOOLS_PREBUILT_NAME=$(basename "${RUST_TOOLS_PREBUILT_NAME:-}")
-            echo "✅ RUST_TOOLS_PREBUILT_NAME=$RUST_TOOLS_PREBUILT_NAME"
-          fi
-
           # 从 build.config.common 读取 CLANG_PREBUILT_BIN，或者用递推路径 fallback
           CLANG_PREBUILT_BIN=""
           if [[ -f ./common/build.config.common ]]; then
-            CLANG_PREBUILT_BIN=$(grep '^CLANG_PREBUILT_BIN=' ./common/build.config.common | cut -d'=' -f2-)
+            CLANG_PREBUILT_BIN=$(grep -m1 '^CLANG_PREBUILT_BIN=' ./common/build.config.common | cut -d'=' -f2- | sed -E "s/^['\"]//; s/['\"]$//")
           fi
 
           if [[ -z "$CLANG_PREBUILT_BIN" ]]; then
@@ -1233,12 +1226,13 @@ jobs:
           fi
 
           # 优先尝试从 CLANG_PREBUILT_BIN 识别出 clang-r，再去掉 clang-，作为 CLANG_VERSION
+          CLANG_VERSION=""
           if [[ "$CLANG_PREBUILT_BIN" =~ clang-(r[0-9a-z]+) ]]; then
             CLANG_VERSION="${BASH_REMATCH[1]}"
           else
             # 如果未匹配到，尝试从 build.config.constants 提取
             if [[ -f ./common/build.config.constants ]]; then
-              CLANG_VERSION=$(grep '^CLANG_VERSION=' ./common/build.config.constants | cut -d'=' -f2 || true)
+              CLANG_VERSION=$(grep -m1 '^CLANG_VERSION=' ./common/build.config.constants | cut -d'=' -f2- | sed -E "s/^['\"]//; s/['\"]$//" || true)
             fi
           fi
 
@@ -1273,53 +1267,16 @@ jobs:
           echo "✅ LIBCLANG_PATH=$LIBCLANG_PATH"
           export PATH="/usr/lib/ccache:$PATH"
 
-          # BINDGEN 检测与 fallback
-          if [[ "$ENABLE_RUST" == "true" ]]; then
-            BINDGEN_BIN="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/$CLANG_PREBUILT_NAME/clang-tools/linux-x86/bin/bindgen"
-            if [ -x "$BINDGEN_BIN" ]; then
-              export BINDGEN="$BINDGEN_BIN"
-              echo "✅ bindgen exists: $BINDGEN_BIN"
-            else
-              echo "⚠️ prebuilts bindgen 未找到，fallback 到 cargo 安装 bindgen 0.69.5"
-              echo "::group::Install bindgen via cargo"
-              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
-              source "$HOME/.cargo/env"
-              cargo install bindgen-cli --version 0.69.5
-              echo "::endgroup::"
-              BINDGEN_BIN=$(which bindgen)
-              export BINDGEN="$BINDGEN_BIN"
-              echo "✅ BINDGEN_BIN (cargo): $BINDGEN_BIN"
-            fi
-          fi
-
-          # PAHOLE 检测与 fallback
-          PAHOLE_BIN="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/$KERNEL_BUILD_TOOLS_PREBUILT_NAME/kernel-build-tools/linux-x86/bin/pahole"
-          if [ ! -x "$PAHOLE_BIN" ]; then
-            PAHOLE_BIN="$(which pahole 2>/dev/null)"
-            [ -x "$PAHOLE_BIN" ] && echo "⚠️ pahole fallback to PATH: $PAHOLE_BIN"
-          fi
-          if [ -x "$PAHOLE_BIN" ]; then
-            echo "✅ pahole exists: $PAHOLE_BIN"
-          else
-            echo "❌ pahole 完全缺失，终止构建"
+          # Manifest-driven Toolchain Detection
+          TOOLCHAIN_SCRIPT="$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/detect-kernel-toolchain.py"
+          TOOLCHAIN_OUTPUT="$RUNNER_TEMP/toolchain.env"
+          if [[ ! -f "$TOOLCHAIN_SCRIPT" ]]; then
+            echo "❌ Toolchain detection script not found: $TOOLCHAIN_SCRIPT"
             exit 13
           fi
-
-          # RUSTC 检测与 fallback
-          if [[ "$ENABLE_RUST" == "true" ]]; then
-            RUSTC_BIN="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/$RUST_TOOLS_PREBUILT_NAME/rust/linux-x86/$RUSTC_DIR_VERSION/bin/rustc"
-            if [ ! -x "$RUSTC_BIN" ]; then
-              RUSTC_BIN="$(which rustc 2>/dev/null)"
-              [ -x "$RUSTC_BIN" ] && echo "⚠️ rustc fallback to PATH: $RUSTC_BIN"
-            fi
-            if [ -x "$RUSTC_BIN" ]; then
-              echo "✅ rustc exists: $RUSTC_BIN"
-              export RUSTC="$RUSTC_BIN"
-            else
-              echo "❌ rustc 完全缺失且 ENABLE_RUST=true，终止构建"
-              exit 13
-            fi
-          fi
+          python3 "$TOOLCHAIN_SCRIPT" --root "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform" --output "$TOOLCHAIN_OUTPUT"
+          source "$TOOLCHAIN_OUTPUT"
+          cat "$TOOLCHAIN_OUTPUT" >> "$GITHUB_ENV"
 
           LD_WRAPPER=""
           if [ "${{ github.event.inputs.BUILD_NOCACHE }}" = "false" ] && [[ "$KERNEL_VERSION" == 5.* ]]; then
